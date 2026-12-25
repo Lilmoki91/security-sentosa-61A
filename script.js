@@ -21,7 +21,23 @@ let currentSection = 'all';
 let currentStatus = 'all';
 let editingResident = null;
 let isAdmin = false;
+let accessMode = null;
+let unsubscribeResidents = null;
+let authCheck = 0;
 let currentSettings = { month: 7, year: 2026, format: 1 };
+
+// Keserasian akaun admin lama tanpa custom claim. Firestore Rules mesti
+// menguatkuasakan kebenaran yang sama; semakan pelayar bukan kawalan keselamatan DB.
+const LEGACY_ADMIN_EMAILS = new Set(['admin@tbb3.com']);
+
+function hasAdminAccess(token) {
+    if (token.claims.admin === true) return true;
+    // Claim admin yang telah ditetapkan (termasuk false) mengatasi akses lama.
+    if (Object.prototype.hasOwnProperty.call(token.claims, 'admin')) return false;
+    const email = String(token.claims.email || '').trim().toLowerCase();
+    return token.claims.firebase?.sign_in_provider === 'password'
+        && LEGACY_ADMIN_EMAILS.has(email);
+}
 
 // ============ DOM ELEMENTS ============
 const loginScreen = document.getElementById('loginScreen');
@@ -36,6 +52,7 @@ const loginPassword = document.getElementById('loginPassword');
 const togglePasswordBtn = document.getElementById('togglePasswordBtn');
 const toggleIcon = document.getElementById('toggleIcon');
 const guestBtn = document.getElementById('guestBtn');
+const modeScreen = document.getElementById('modeScreen');
 const searchBar = document.getElementById('searchBar');
 const searchInput = document.getElementById('searchInput');
 const searchToggleBtn = document.getElementById('searchToggleBtn');
@@ -86,6 +103,25 @@ function showToast(message, type = 'success') {
 }
 
 // ============ AUTH ============
+function getAuthErrorMessage(error) {
+    const messages = {
+        'auth/invalid-email': 'Format email tidak sah.',
+        'auth/user-not-found': 'Email atau password salah.',
+        'auth/wrong-password': 'Email atau password salah.',
+        'auth/invalid-credential': 'Email atau password salah.',
+        'auth/invalid-login-credentials': 'Email atau password salah.',
+        'auth/user-disabled': 'Akaun ini telah dinyahaktifkan. Hubungi pengurus sistem.',
+        'auth/too-many-requests': 'Terlalu banyak cubaan login. Tunggu sebentar sebelum mencuba lagi.',
+        'auth/network-request-failed': 'Tidak dapat menghubungi Firebase. Semak sambungan internet anda.',
+        'auth/operation-not-allowed': 'Login Email/Password belum diaktifkan dalam Firebase Authentication.',
+        'auth/unauthorized-domain': 'Domain laman ini belum dibenarkan dalam Firebase Authentication.',
+        'auth/invalid-api-key': 'Konfigurasi API key Firebase tidak sah.',
+        'auth/user-token-expired': 'Sesi telah tamat. Sila log masuk semula.',
+        'auth/admin-required': 'Email dan password telah disahkan, tetapi akaun ini tidak dibenarkan mengakses Panel Admin. Gunakan akaun admin yang dibenarkan; akaun penduduk tidak mempunyai akses.'
+    };
+    return messages[error.code] || `Pengesahan gagal (${error.code || 'ralat tidak diketahui'}). Sila cuba lagi atau hubungi pengurus sistem.`;
+}
+
 togglePasswordBtn.addEventListener('click', () => {
     loginPassword.type = loginPassword.type === 'password' ? 'text' : 'password';
     toggleIcon.classList.toggle('fa-eye');
@@ -104,9 +140,9 @@ loginBtn.addEventListener('click', () => {
     loginBtn.disabled = true;
     loginError.classList.add('hidden');
     auth.signInWithEmailAndPassword(email, password)
-        .then(() => showToast('Log masuk berjaya! ✅'))
-        .catch(() => {
-            loginError.innerHTML = '❌ Email atau password salah!';
+        .then(() => { loginPassword.value = ''; })
+        .catch((error) => {
+            loginError.textContent = '❌ ' + getAuthErrorMessage(error);
             loginError.classList.remove('hidden');
             loginBtn.innerHTML = '<i class="fas fa-sign-in-alt mr-2"></i>Log Masuk (Admin)';
             loginBtn.disabled = false;
@@ -123,64 +159,99 @@ logoutBtn.addEventListener('click', () => {
     }
 });
 
-// Guest back button - return to login screen
-guestBackBtn.addEventListener('click', () => {
+function clearAdminView() {
+    accessMode = null;
+    if (unsubscribeResidents) { unsubscribeResidents(); unsubscribeResidents = null; }
+    residentsData = { '61A': [], '61B': [], '61C': [], '61D': [], '61E': [], 'OTHER': [] };
+    renderResidents();
+    closeModal();
+    summaryContent.innerHTML = '';
+    modalResidentInfo.innerHTML = '';
+    [inputAmount, inputMemo, inputWhatsApp, inputDate].forEach(input => { input.value = ''; });
+    settingsModal.classList.add('hidden');
+    summaryModal.classList.add('hidden');
     mainApp.classList.add('hidden');
-    loginScreen.classList.remove('hidden');
-    isAdmin = false;
-    showToast('Kembali ke laman login 👋');
-});
+    modeScreen.classList.add('hidden');
+}
 
-guestBtn.addEventListener('click', () => {
-    loginScreen.classList.add('hidden');
+function chooseMode(mode) {
+    if (!isAdmin || !auth.currentUser) return;
+    accessMode = mode;
+    modeScreen.classList.add('hidden');
     mainApp.classList.remove('hidden');
-    adminBadge.classList.add('hidden');
-    logoutBtn.classList.add('hidden');
+    adminBadge.classList.remove('hidden');
+    logoutBtn.classList.remove('hidden');
     guestBackBtn.classList.remove('hidden');
-    isAdmin = false;
+    settingsBtn.classList.toggle('hidden', mode !== 'edit');
+    document.getElementById('modeLabel').textContent = mode === 'edit' ? 'Admin • Edit Data' : 'Admin • Lihat Sahaja';
     initApp();
-    showToast('Mode lihat sahaja 👁️');
-});
+    showToast(mode === 'edit' ? 'Mod edit data' : 'Mod lihat sahaja — tiada perubahan data');
+}
 
-auth.onAuthStateChanged((user) => {
-    if (user) {
+guestBackBtn.addEventListener('click', () => {
+    if (!isAdmin) return;
+    clearAdminView();
+    modeScreen.classList.remove('hidden');
+});
+guestBtn.addEventListener('click', () => chooseMode('view'));
+document.getElementById('editModeBtn').addEventListener('click', () => chooseMode('edit'));
+document.getElementById('modeLogoutBtn').addEventListener('click', () => logoutBtn.click());
+
+auth.onAuthStateChanged(async (user) => {
+    const check = ++authCheck;
+    isAdmin = false;
+    clearAdminView();
+    loginScreen.classList.remove('hidden');
+    loginError.classList.add('hidden');
+    loginBtn.disabled = !!user;
+    loginBtn.innerHTML = user ? 'Menyemak akses admin...' : '<i class="fas fa-sign-in-alt mr-2"></i>Log Masuk (Admin)';
+    if (!user) return;
+    try {
+        // Semak identiti daripada token Firebase, bukan teks dalam borang login.
+        const token = await user.getIdTokenResult(true);
+        if (check !== authCheck || auth.currentUser?.uid !== user.uid) return;
+        if (!hasAdminAccess(token)) {
+            const error = new Error('Kebenaran admin diperlukan.');
+            error.code = 'auth/admin-required';
+            throw error;
+        }
         isAdmin = true;
         loginScreen.classList.add('hidden');
-        mainApp.classList.remove('hidden');
-        adminBadge.classList.remove('hidden');
-        logoutBtn.classList.remove('hidden');
-        guestBackBtn.classList.add('hidden');
-        initApp();
-        showToast(`Admin: ${user.email} ✅`);
-    } else {
-        isAdmin = false;
-        mainApp.classList.add('hidden');
-        loginScreen.classList.remove('hidden');
-        adminBadge.classList.add('hidden');
-        logoutBtn.classList.add('hidden');
-        guestBackBtn.classList.add('hidden');
-        loginError.classList.add('hidden');
-        loginBtn.innerHTML = '<i class="fas fa-sign-in-alt mr-2"></i>Log Masuk (Admin)';
-        loginBtn.disabled = false;
+        modeScreen.classList.remove('hidden');
+        showToast('Akses admin disahkan. Sila pilih mod.');
+    } catch (error) {
+        if (check !== authCheck) return;
+        loginError.textContent = getAuthErrorMessage(error);
+        loginError.classList.remove('hidden');
+    } finally {
+        if (check === authCheck) {
+            loginBtn.disabled = false;
+            loginBtn.innerHTML = '<i class="fas fa-sign-in-alt mr-2"></i>Log Masuk (Admin)';
+        }
     }
 });
 
 // ============ INIT APP ============
 async function initApp() {
+    if (!isAdmin || !accessMode) return;
+    if (unsubscribeResidents) unsubscribeResidents();
     const residentsRef = db.collection('tbb3').doc('residents').collection('all');
-    residentsRef.onSnapshot((snapshot) => {
+    unsubscribeResidents = residentsRef.onSnapshot((snapshot) => {
+        if (!isAdmin || !accessMode) return;
         residentsData = { '61A': [], '61B': [], '61C': [], '61D': [], '61E': [], 'OTHER': [] };
         snapshot.forEach((doc) => {
             const data = doc.data();
             const section = data.section || 'OTHER';
             if (residentsData[section]) residentsData[section].push({ id: doc.id, ...data });
         });
-        if (Object.values(residentsData).every(arr => arr.length === 0)) createDefaultResidents();
+        if (accessMode === 'edit' && Object.values(residentsData).every(arr => arr.length === 0)) {
+            createDefaultResidents().catch(() => showToast('Gagal menyediakan rekod penduduk.', 'warning'));
+        }
         Object.keys(residentsData).forEach(s => {
             residentsData[s].sort((a, b) => (parseInt(a.houseNo) || 0) - (parseInt(b.houseNo) || 0));
         });
         renderResidents();
-    });
+    }, () => showToast('Gagal memuatkan rekod. Semak kebenaran akses Firebase.', 'warning'));
     
     try {
         const settingsDoc = await db.collection('tbb3').doc('settings').get();
@@ -198,10 +269,11 @@ async function initApp() {
 }
 
 async function createDefaultResidents() {
+    if (!isAdmin || accessMode !== 'edit') return;
     const batch = db.batch();
     const residentsRef = db.collection('tbb3').doc('residents').collection('all');
     const snapshot = await residentsRef.get();
-    if (snapshot.empty) {
+    if (snapshot.empty && isAdmin && accessMode === 'edit') {
         const defaultResidents = {
             '61A': [
                 { houseNo: '1', name: 'PUA SENG HENG' }, { houseNo: '2A', name: 'STEPHEN' }, { houseNo: '3', name: 'TEE TECK LEONG' },
@@ -310,8 +382,8 @@ function renderYearGrid() {
 }
 
 settingsBtn.addEventListener('click', async () => {
-    if (!isAdmin) { 
-        showToast('Admin sahaja!', 'warning'); 
+    if (!isAdmin || accessMode !== 'edit') { 
+        showToast('Sila pilih mod Edit Data.', 'warning'); 
         return; 
     }
     
@@ -330,6 +402,7 @@ settingsBtn.addEventListener('click', async () => {
         formatSelect.value = 1;
     }
     
+    if (!isAdmin || accessMode !== 'edit') return;
     renderMonthGrid();
     renderYearGrid();
     updateHeaderDisplay();
@@ -366,6 +439,7 @@ formatSelect.addEventListener('change', () => {
 });
 
 saveSettingsBtn.addEventListener('click', async () => {
+    if (!isAdmin || accessMode !== 'edit') return;
     currentSettings.format = parseInt(formatSelect.value);
     
     try {
@@ -475,7 +549,7 @@ searchInput.addEventListener('input', renderResidents);
 
 // ============ EDIT MODAL ============
 function openEditModal(resident) {
-    if (!isAdmin) { showToast('Hanya admin boleh edit! 🔒', 'warning'); return; }
+    if (!isAdmin || accessMode !== 'edit') { showToast('Mod lihat sahaja. Pilih Edit Data untuk mengubah rekod. 🔒', 'warning'); return; }
     editingResident = resident;
     modalResidentInfo.innerHTML = `<div class="flex items-center space-x-3"><div class="bg-blue-600 text-white w-12 h-12 rounded-xl flex items-center justify-center font-bold text-lg">${resident.houseNo}</div><div><p class="text-xs text-blue-600 font-medium">Seksyen ${resident.section}</p><p class="font-bold text-gray-800">${resident.name || 'Kosong'}</p></div></div>`;
     inputAmount.value = resident.amount || '';
@@ -502,7 +576,7 @@ document.querySelectorAll('.amount-btn').forEach(btn => {
 });
 
 saveBtn.addEventListener('click', async () => {
-    if (!editingResident || !isAdmin) return;
+    if (!editingResident || !isAdmin || accessMode !== 'edit') return;
     saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>Menyimpan...';
     saveBtn.disabled = true;
     try {
@@ -522,7 +596,7 @@ saveBtn.addEventListener('click', async () => {
 });
 
 deleteBtn.addEventListener('click', async () => {
-    if (!editingResident || !isAdmin) return;
+    if (!editingResident || !isAdmin || accessMode !== 'edit') return;
     if (!confirm('Padam data bayaran?')) return;
     try {
         await db.collection('tbb3').doc('residents').collection('all').doc(editingResident.id).update({
