@@ -70,6 +70,7 @@ const inputAmount = document.getElementById('inputAmount');
 const inputMemo = document.getElementById('inputMemo');
 const inputWhatsApp = document.getElementById('inputWhatsApp');
 const inputDate = document.getElementById('inputDate');
+const inputName = document.getElementById('inputName');
 const exportCsvBtn = document.getElementById('exportCsvBtn');
 const exportWaBtn = document.getElementById('exportWaBtn');
 const headerPeriod = document.getElementById('headerPeriod');
@@ -167,7 +168,7 @@ function clearAdminView() {
     closeModal();
     summaryContent.innerHTML = '';
     modalResidentInfo.innerHTML = '';
-    [inputAmount, inputMemo, inputWhatsApp, inputDate].forEach(input => { input.value = ''; });
+    [inputAmount, inputMemo, inputWhatsApp, inputDate, inputName].forEach(input => { input.value = ''; });
     settingsModal.classList.add('hidden');
     summaryModal.classList.add('hidden');
     mainApp.classList.add('hidden');
@@ -552,6 +553,7 @@ function openEditModal(resident) {
     if (!isAdmin || accessMode !== 'edit') { showToast('Mod lihat sahaja. Pilih Edit Data untuk mengubah rekod. 🔒', 'warning'); return; }
     editingResident = resident;
     modalResidentInfo.innerHTML = `<div class="flex items-center space-x-3"><div class="bg-blue-600 text-white w-12 h-12 rounded-xl flex items-center justify-center font-bold text-lg">${resident.houseNo}</div><div><p class="text-xs text-blue-600 font-medium">Seksyen ${resident.section}</p><p class="font-bold text-gray-800">${resident.name || 'Kosong'}</p></div></div>`;
+    inputName.value = resident.name || '';
     inputAmount.value = resident.amount || '';
     inputMemo.value = resident.memo || '';
     inputWhatsApp.value = resident.whatsapp || '';
@@ -581,6 +583,7 @@ saveBtn.addEventListener('click', async () => {
     saveBtn.disabled = true;
     try {
         await db.collection('tbb3').doc('residents').collection('all').doc(editingResident.id).update({
+            name: inputName.value.trim(),
             status: btnPaid.classList.contains('text-green-700') ? 'paid' : btnUnpaid.classList.contains('text-red-700') ? 'unpaid' : '',
             amount: inputAmount.value, memo: inputMemo.value, whatsapp: inputWhatsApp.value, date: inputDate.value,
             updatedAt: firebase.firestore.FieldValue.serverTimestamp()
